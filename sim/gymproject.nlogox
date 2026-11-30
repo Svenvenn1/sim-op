@@ -1,0 +1,1912 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.3" snapToGrid="true">
+  <code><![CDATA[; Create breeds
+breed [members member]
+breed [machines machine]
+
+; Set global variables
+globals [
+  strength-machine-types
+  gym-open-hour
+  gym-close-hour
+  minutes-per-day
+  total-cancellations
+  total-recruitments
+  good-today
+  neutral-today
+  bad-today
+  cumulative-profit
+  recent-profits
+]
+
+; Set member variables
+members-own [
+  at-gym?
+  current-machine
+  attendance-prob
+  going-today?
+  arrival-minute
+  workout
+  exercise-time-left
+  between-machines?
+  waiting-for
+  wait-time-today
+  deferred-exercises
+  workout-history
+]
+
+; Set machine variables
+machines-own [
+  machine-type
+  in-use?
+  user
+  sets-remaining
+  set-duration
+  set-time-left
+]
+
+; Set up / initialize model
+to setup
+  clear-all
+  setup-time
+  setup-machine-types
+  setup-machines
+  setup-initial-members
+  set total-cancellations 0
+  set total-recruitments 0
+  set good-today 0
+  set neutral-today 0
+  set bad-today 0
+  set cumulative-profit 0
+  set recent-profits []
+  reset-ticks
+end
+
+; Start model
+to go
+  if minute-of-day = 0 [ 
+    start-new-day ; Begin simulating a new day
+    set recent-profits lput daily-profit recent-profits ; Append daily profits to recent profits
+    if length recent-profits > 100 [
+      set recent-profits but-first recent-profits ; Keep recent profits for the last 100 days, 
+                                                  ; dropping the oldest entries if the list grows too long
+    ]
+  ]
+  ask members [ act ]
+  set cumulative-profit cumulative-profit + (daily-profit / 1440) ; Increase cumulative profit
+  tick
+end
+
+
+; ====== SETUPS ======
+
+; Set up the starting members
+to setup-initial-members
+  create-members initial-members [
+    set at-gym? false
+    set current-machine nobody
+    set attendance-prob random-attendance-prob
+    set going-today? false
+    set arrival-minute -1 ; No arrival time before simulation has begun
+    set workout []
+    set exercise-time-left 0
+    set between-machines? false
+    set waiting-for nobody
+    set wait-time-today 0
+    set deferred-exercises []
+    set workout-history []
+    set shape "person"
+    set color blue
+    set size 1.2
+    hide-turtle
+  ]
+end
+
+to setup-machine-types
+  set strength-machine-types
+    ["bench" "squat-rack" "cable" "leg-press" "deadlift" "pulldown"]
+end
+
+to setup-machines
+  ; 2D list of machine type, number of machines and color
+  let type-data (list
+    (list "treadmill"   num-treadmills    red)
+    (list "bench"       num-benches       blue)
+    (list "squat-rack"  num-squat-racks   green)
+    (list "cable"       num-cables        yellow)
+    (list "leg-press"   num-leg-presses   orange)
+    (list "deadlift"    num-deadlifts     violet)
+    (list "pulldown"    num-pulldowns     cyan)
+  )
+
+  ; Evenly space out machines across the world
+  let n-rows length type-data
+  let row-step (world-height - 2) / n-rows
+
+  let i 0
+  foreach type-data [ row ->
+    let t         item 0 row
+    let n         item 1 row
+    let row-color item 2 row
+    let y-pos     max-pycor - 1 - (i * row-step)
+
+    if n > 0 [
+      let col-step (world-width - 2) / n
+      let j 0
+      repeat n [
+        ; Create machine at coordinate
+        create-machines 1 [
+          set machine-type t
+          set in-use? false
+          set user nobody
+          set sets-remaining 0
+          set set-duration 0
+          set set-time-left 0
+          set shape "box"
+          set color row-color
+          set size 1.2
+          setxy (min-pxcor + 1 + j * col-step) y-pos
+        ]
+        set j j + 1
+      ]
+    ]
+    set i i + 1
+  ]
+end
+
+; ==== END SETUPS ====
+
+
+; ======== TIME ========
+
+; Derive time logic where 1 minute = 1 tick
+to setup-time
+  set gym-open-hour 6
+  set gym-close-hour 22
+  set minutes-per-day 1440
+end
+
+; Number of days went by
+to-report current-day
+  report floor (ticks / minutes-per-day)
+end
+
+; Minute of day
+to-report minute-of-day
+  report ticks mod minutes-per-day
+end
+
+; Hour of day
+to-report current-hour
+  report floor (minute-of-day / 60)
+end
+
+; Minute of current hour
+to-report current-minute
+  report minute-of-day mod 60
+end
+
+; Boolean, true if gym is open (time is between 6am and 10 pm, or 0600-2200, false else
+to-report gym-open?
+  report (current-hour >= gym-open-hour) and (current-hour < gym-close-hour)
+end
+
+; Create time display
+to-report time-string
+  report (word
+    "Day " current-day "  "
+    (pad current-hour) ":" (pad current-minute)
+    (ifelse-value gym-open? [" (open)"] [" (closed)"]))
+end
+
+; Hepler to add (pad) a 0 before single digit time, for example 9 -> 09
+to-report pad [n]
+  report ifelse-value (n < 10) [(word "0" n)] [(word n)]
+end
+
+; Set workout type counts for the day to 0
+to start-new-day
+  set good-today 0
+  set neutral-today 0
+  set bad-today 0
+  ask members [ plan-day ]
+end
+
+; ====== END TIME ======
+
+
+; ====== DAILY PLANNING & WORKOUTS ======
+
+; Decide if member is going to gym or not
+to plan-day
+  ifelse random-float 1 < attendance-prob [ ; Go to gym or not based on probability
+    set going-today? true
+    set arrival-minute pick-arrival-minute
+    set workout generate-workout
+  ] [
+    set going-today? false
+    set arrival-minute -1
+    set workout []
+  ]
+end
+
+; Choose workout type and generate workout 
+to-report generate-workout
+  ifelse random-float 1 < 0.3
+    [ report generate-stamina-workout ]
+    [ report generate-strength-workout ]
+end
+
+; Generate stamina workout to only use treadmill and last between 30-90 minutes
+to-report generate-stamina-workout
+  let duration 30 + random 61
+  report (list (list "treadmill" duration))
+end
+
+; Randomly choose 3-6 machines you want to use
+to-report generate-strength-workout
+  let n-exercises 3 + random 4
+  let chosen-types n-of n-exercises strength-machine-types
+  report map [ t ->
+    (list t (2 + random 4) 4)
+  ] chosen-types
+end
+
+; ====== END WORKOUTS ======
+
+
+; ====== MEMBER ACTIONS ======
+
+; Go to the gym if it is arrival time
+to act
+  if not at-gym? [
+    if going-today? and minute-of-day = arrival-minute [ arrive-at-gym ]
+    stop
+  ]
+  ; Do exercise if no one is using machine and it is your next exercise
+  if waiting-for != nobody [ wait-step  stop ]
+  if between-machines?     [ start-next-exercise  stop ]
+  do-workout-step
+end
+
+to arrive-at-gym
+  set at-gym? true
+  move-to one-of patches with [not any? turtles-here]
+  show-turtle
+  start-next-exercise
+end
+
+; Start next exercise in workout
+to start-next-exercise
+  set between-machines? false
+  if empty? workout [ end-workout false  stop ] ; End workout if there are no more exercises
+
+  ; Get next exercise
+  let block first workout
+  let next-type first block
+  let is-stamina? (length block = 2)
+
+  ; Find free machine
+  let free-machine one-of machines with
+    [machine-type = next-type and not in-use?]
+
+  ; Use machine if available
+  ifelse free-machine != nobody [
+    move-to free-machine
+    start-using-with-block free-machine block
+  ] [
+    ifelse is-stamina? [
+      end-workout true
+    ] [
+      decide-wait-or-skip next-type block
+    ]
+  ]
+end
+
+; Wait, defer or skip exercise if machine is occupied
+to decide-wait-or-skip [t block]
+  ; Find machines of required type and shortest estimated wait
+  let candidates machines with [machine-type = t]
+  let soonest min-one-of candidates [estimated-wait]
+  let wait-mins [estimated-wait] of soonest
+
+  ; If machine is free soon, wait
+  ifelse wait-mins <= [set-duration] of soonest [
+    set waiting-for soonest
+    move-to soonest
+  ] [
+    ; Skip exercise if it already has been deferred
+    ifelse member? t deferred-exercises [
+      set wait-time-today wait-time-today + 5
+      set workout but-first workout
+      set between-machines? true
+      check-wait-threshold
+    ] [
+      ; Defer exercise and try again later
+      set deferred-exercises lput t deferred-exercises
+      set workout lput block but-first workout
+      set between-machines? true
+    ]
+  ]
+end
+
+; Wait for machine to be vacant
+to wait-step
+  set wait-time-today wait-time-today + 1
+  
+  ; start using when vacant
+  if not [in-use?] of waiting-for [
+    let m waiting-for
+    set waiting-for nobody
+    let block first workout
+    move-to m
+    start-using-with-block m block
+    stop
+  ]
+  check-wait-threshold
+end
+
+; End workout if wait time has been too long
+to check-wait-threshold
+  if wait-time-today >= effective-max-wait [
+    end-workout true
+  ]
+end
+
+; Do a minute of current exercise
+to do-workout-step 
+  if current-machine = nobody [ ; Move to next exercise if member is not using the machine
+    set between-machines? true
+    stop
+  ]
+  
+  ; Reduce time left on exercise machine
+  set exercise-time-left exercise-time-left - 1
+  ask current-machine [
+    if sets-remaining > 0 [
+      set set-time-left set-time-left - 1
+      if set-time-left <= 0 [
+        set sets-remaining sets-remaining - 1
+        set set-time-left set-duration
+      ]
+    ]
+  ]
+  
+  ; Go to next machine when exercise is finished
+  if exercise-time-left <= 0 [
+    stop-using
+    if not empty? workout [
+      set workout but-first workout
+    ]
+    set between-machines? true
+    move-to one-of patches with [not any? turtles-here]
+  ]
+end
+
+; End workout and record workout history
+to end-workout [bad?]
+  ; Stop using last machine
+  if current-machine != nobody [ stop-using ]
+  set waiting-for nobody
+
+  ; Save and categorize workout type
+  let outcome categorize-workout bad?
+  set workout-history lput outcome workout-history
+  
+  ; Keep the 10 last exercises in mind
+  if length workout-history > 10 [
+    set workout-history but-first workout-history
+  ]
+
+  ; Count workout types for the day
+  if outcome = "good"    [ set good-today    good-today    + 1 ]
+  if outcome = "neutral" [ set neutral-today neutral-today + 1 ]
+  if outcome = "bad"     [ set bad-today     bad-today     + 1 ]
+
+  ; Cancel membership if there has been too many bad workouts in the history
+  if (count-outcomes "bad") >= max-bad-workouts [
+    cancel-membership
+    stop
+  ]
+
+  ; Refer gym to friend if there has been many good workouts lately
+  if (count-outcomes "good") >= effective-min-good-workouts [
+    if random-float 100 < recruitment-chance [
+      recruit-new-member
+    ]
+  ]
+
+  leave-gym
+end
+
+to cancel-membership
+  set total-cancellations total-cancellations + 1
+  leave-gym
+  die
+end
+
+; Get ready for next day
+to leave-gym
+  set at-gym? false
+  set going-today? false
+  set wait-time-today 0
+  set deferred-exercises []
+  hide-turtle
+end
+
+; ====== END MEMBER ACTIONS ======
+
+
+; ====== MACHINE BINDING ======
+
+to start-using [m] 
+  set current-machine m
+  set color [color] of m
+  ask m [
+    set in-use? true
+    set user myself
+  ]
+end
+
+; Set exercise details and use machine
+to start-using-with-block [m block]   
+  let is-stamina? (length block = 2)
+  start-using m
+  ; Set duration for stamina workout
+  ifelse is-stamina? [
+    set exercise-time-left item 1 block
+    ask m [
+      set sets-remaining 0
+      set set-duration 0
+      set set-time-left 0
+    ]
+  ] [
+    ; Set sets and duration for strength workout
+    let n-sets item 1 block
+    let dur    item 2 block
+    set exercise-time-left n-sets * dur
+    ask m [
+      set sets-remaining n-sets
+      set set-duration dur
+      set set-time-left dur
+    ]
+  ]
+end
+
+
+to stop-using        
+  if current-machine != nobody [
+    ask current-machine [
+      set in-use? false
+      set user nobody
+      set sets-remaining 0
+      set set-duration 0
+      set set-time-left 0
+    ]
+    set current-machine nobody
+    set color blue
+  ]
+end
+
+
+; ====== REPORTERS ======
+
+; Calculate wait time until machine is available
+to-report estimated-wait
+  ifelse sets-remaining > 0
+    [ report set-time-left + (sets-remaining - 1) * set-duration ]
+    [ report exercise-time-left-of-user ]
+end
+
+; Report remaining exervise time of the member using the machine
+to-report exercise-time-left-of-user
+  ifelse user = nobody
+    [ report 0 ]
+    [ report [exercise-time-left] of user ]
+end
+
+; Choose arrival time based on peak hours
+to-report pick-arrival-minute
+  let peak-hours [6 7 8 18 19 20]
+  let weights []
+  let h gym-open-hour
+  
+  ; Make peak hours more likely to be chosen
+  while [h < gym-close-hour] [
+    let w ifelse-value (member? h peak-hours) [peak-strength] [1]
+    set weights lput w weights
+    set h h + 1
+  ]
+  
+  ; Pick random hour and minute to arrive at the gym
+  let chosen-hour gym-open-hour + weighted-pick weights
+  report (chosen-hour * 60) + random 60
+end
+
+; Helper for choosing random arrival time with peak distribution
+to-report weighted-pick [ws]
+  let total sum ws
+  let r random-float total
+  let i 0
+  let acc 0
+  foreach ws [ w ->
+    set acc acc + w
+    if r < acc [ report i ]
+    set i i + 1
+  ]
+  report (length ws) - 1
+end
+
+; Categorise workout based on waiting time
+to-report categorize-workout [bad?]
+  if bad? [ report "bad" ]
+  if wait-time-today < (good-workout-coefficient * effective-max-wait) [
+    report "good"
+  ]
+  report "neutral"
+end
+
+; Count how many workout outcomes a member has in their history
+to-report count-outcomes [outcome-label]
+  report length filter [x -> x = outcome-label] workout-history
+end
+
+; Use normal distribution to set random attendance probability between 0.1 and 0.9 for a day
+to-report random-attendance-prob
+  let p random-normal 0.5 0.16
+  if p < 0.1 [ report 0.1 ]
+  if p > 0.9 [ report 0.9 ]
+  report p
+end
+
+
+to recruit-new-member
+  set total-recruitments total-recruitments + 1
+  hatch-members 1 [
+    set at-gym? false
+    set current-machine nobody
+    set attendance-prob random-attendance-prob
+    set going-today? false
+    set arrival-minute -1
+    set workout []
+    set exercise-time-left 0
+    set between-machines? false
+    set waiting-for nobody
+    set wait-time-today 0
+    set deferred-exercises []
+    set workout-history []
+    set shape "person"
+    set color blue
+    set size 1.2
+    hide-turtle
+  ]
+end
+
+; Compute daily revenue
+to-report daily-revenue
+  report (count members) * (monthly-membership-fee / 30)
+end
+
+; Compute daily machine cost
+to-report daily-machine-cost
+  report (count machines) * daily-cost-per-machine
+end
+
+; Compute daily profit
+to-report daily-profit
+  report daily-revenue - daily-machine-cost - daily-staff-cost
+end
+
+; Compute daily staff cost with the amount of staff scaling based on amount of members
+to-report daily-staff-cost
+  let n-staff ceiling (count members / members-per-staff)
+  report n-staff * daily-cost-per-staff
+end
+
+; Adjust price sensitivity based on membership price
+to-report price-factor
+  report 1 + ((monthly-membership-fee - 50) / 100)
+end
+
+; Adjust wait threshold with price sensitivity
+to-report effective-max-wait
+  report max-wait-minutes / price-factor
+end
+
+; Adjust good workout threshold with price sensitivity
+to-report effective-min-good-workouts
+  let n round (min-good-workouts * price-factor)
+  if n > 10 [ report 10 ]
+  if n < 1  [ report 1 ]
+  report n
+end
+
+; Compute average profit from recent days
+to-report mean-recent-profit
+  ifelse empty? recent-profits
+    [ report 0 ]
+    [ report mean recent-profits ]
+end]]></code>
+  <widgets>
+    <view x="370" wrappingAllowedX="true" y="5" frameRate="30.0" minPycor="-16" height="434" showTickCounter="true" patchSize="13.0" fontSize="10" wrappingAllowedY="true" width="434" tickCounterLabel="ticks" maxPycor="16" updateMode="0" maxPxcor="16" minPxcor="-16"></view>
+    <slider x="1065" step="1" y="115" max="30" width="250" display="max-wait-minutes" height="50" min="1" direction="Horizontal" default="10.0" variable="max-wait-minutes"></slider>
+    <slider x="1065" step="10" y="5" max="1000" width="250" display="initial-members" height="50" min="10" direction="Horizontal" default="350.0" variable="initial-members"></slider>
+    <slider x="1065" step="1" y="60" max="10" width="250" display="peak-strength" height="50" min="1" direction="Horizontal" default="3.0" variable="peak-strength"></slider>
+    <monitor x="715" precision="17" y="445" height="60" fontSize="11" width="100" display="Waiting">count members with [waiting-for != nobody]</monitor>
+    <button x="430" y="510" height="40" disableUntilTicks="false" forever="true" kind="Observer" width="55">go</button>
+    <button x="370" y="510" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="55">setup</button>
+    <monitor x="610" precision="17" y="445" height="60" fontSize="11" width="100" display="In Gym">count members with [at-gym?]</monitor>
+    <monitor x="505" precision="17" y="445" height="60" fontSize="11" width="100" display="Members">count members</monitor>
+    <monitor x="365" precision="17" y="445" height="60" fontSize="11" width="135" display="Day and time">time-string</monitor>
+    <slider x="810" step="1" y="60" max="20" width="250" display="num-benches" height="50" min="1" direction="Horizontal" default="5.0" variable="num-benches"></slider>
+    <slider x="810" step="1" y="115" max="20" width="250" display="num-squat-racks" height="50" min="1" direction="Horizontal" default="5.0" variable="num-squat-racks"></slider>
+    <slider x="810" step="1" y="5" max="20" width="250" display="num-treadmills" height="50" min="1" direction="Horizontal" default="10.0" variable="num-treadmills"></slider>
+    <slider x="810" step="1" y="170" max="20" width="250" display="num-cables" height="50" min="1" direction="Horizontal" default="5.0" variable="num-cables"></slider>
+    <slider x="810" step="1" y="225" max="10" width="250" display="num-leg-presses" height="50" min="1" direction="Horizontal" default="3.0" variable="num-leg-presses"></slider>
+    <slider x="810" step="1" y="280" max="10" width="250" display="num-deadlifts" height="50" min="1" direction="Horizontal" default="4.0" variable="num-deadlifts"></slider>
+    <slider x="810" step="1" y="335" max="5" width="250" display="num-pulldowns" height="50" min="1" direction="Horizontal" default="3.0" variable="num-pulldowns"></slider>
+    <slider x="1065" step="0.01" y="170" max="1" width="250" display="good-workout-coefficient" height="50" min="0" direction="Horizontal" default="0.5" variable="good-workout-coefficient"></slider>
+    <slider x="1065" step="1" y="225" max="10" width="250" display="max-bad-workouts" height="50" min="1" direction="Horizontal" default="3.0" variable="max-bad-workouts"></slider>
+    <slider x="1065" step="1" y="280" max="10" width="250" display="min-good-workouts" height="50" min="1" direction="Horizontal" default="7.0" variable="min-good-workouts"></slider>
+    <slider x="1065" step="1" y="335" max="20" width="250" display="recruitment-chance" height="50" min="0" direction="Horizontal" default="5.0" variable="recruitment-chance"></slider>
+    <monitor x="505" precision="17" y="510" height="60" fontSize="11" width="100" display="Cancellations">total-cancellations</monitor>
+    <monitor x="610" precision="17" y="510" height="60" fontSize="11" width="100" display="Recruitments">total-recruitments</monitor>
+    <monitor x="715" precision="17" y="510" height="60" fontSize="11" width="100" display="Daily Revenue">daily-revenue</monitor>
+    <monitor x="505" precision="17" y="575" height="60" fontSize="11" width="100" display="Machine Cost">daily-machine-cost</monitor>
+    <monitor x="610" precision="17" y="575" height="60" fontSize="11" width="100" display="Daily Profit">daily-profit</monitor>
+    <monitor x="715" precision="17" y="575" height="60" fontSize="11" width="100" display="Cum. Profit">cumulative-profit</monitor>
+    <slider x="1065" step="1" y="390" max="150" width="250" display="monthly-membership-fee" height="50" min="10" direction="Horizontal" default="70.0" variable="monthly-membership-fee"></slider>
+    <slider x="810" step="1" y="390" max="50" width="250" display="daily-cost-per-machine" height="50" min="0" direction="Horizontal" default="12.0" variable="daily-cost-per-machine"></slider>
+    <plot x="5" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="count" y="0" xMin="0.0" height="195" legend="true" xMax="10.0" yMin="0.0" width="355" xAxis="current-day" display="Members">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Members" color="-13791810" legend="true">
+        <setup></setup>
+        <update>plot count members</update>
+      </pen>
+    </plot>
+    <plot x="5" autoPlotX="true" yMax="10.0" autoPlotY="true" y="195" xMin="0.0" height="210" legend="true" xMax="10.0" yMin="0.0" width="355" display="Gym occupancy">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="at gym" color="-13840069" legend="true">
+        <setup></setup>
+        <update>plot count members with [at-gym?]</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="waiting" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot count members with [waiting-for != nobody]</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="working out" color="-7500403" legend="true">
+        <setup></setup>
+        <update>plot count members with [at-gym? and current-machine != nobody]</update>
+      </pen>
+    </plot>
+    <plot x="5" autoPlotX="true" yMax="10.0" autoPlotY="true" y="405" xMin="0.0" height="180" legend="false" xMax="10.0" yMin="0.0" width="355" display="Cancellations">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot total-cancellations</update>
+      </pen>
+    </plot>
+    <plot x="5" autoPlotX="true" yMax="10.0" autoPlotY="true" y="585" xMin="0.0" height="210" legend="true" xMax="10.0" yMin="0.0" width="360" display="Workout types per day">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="good" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plotxy current-day good-today</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="neutral" color="-987046" legend="true">
+        <setup></setup>
+        <update>plotxy current-day neutral-today</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="bad" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plotxy current-day bad-today</update>
+      </pen>
+    </plot>
+    <slider x="1065" step="1" y="445" max="100" width="250" display="members-per-staff" height="50" min="20" direction="Horizontal" default="55.0" variable="members-per-staff"></slider>
+    <slider x="1065" step="1" y="500" max="200" width="250" display="daily-cost-per-staff" height="50" min="50" direction="Horizontal" default="80.0" variable="daily-cost-per-staff"></slider>
+    <plot x="825" autoPlotX="true" yMax="10.0" autoPlotY="true" y="550" xMin="0.0" height="220" legend="false" xMax="10.0" yMin="0.0" width="595" display="Daily Profit over Time">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-4079321" legend="true">
+        <setup></setup>
+        <update>plotxy current-day daily-profit</update>
+      </pen>
+    </plot>
+  </widgets>
+  <info>## WHAT IS IT?
+
+This is an agent based model of a gym, that simulates how membership price and capacity constraints affects long term profit. In short, members arrive at the gym in accordance with individual workout habits, complete workouts using shared equipment, and decide if they want to continue or quit their membership based on the congestion and wait time on their recent workouts. 
+
+The model tries to answer what pricing strategy maximises long term profit, when members are sensitive to membership price.
+
+## HOW IT WORKS
+
+(what rules the agents use to create the overall behavior of the model)
+Each tick represents 1 minute, with the gym being open from 6am to 10pm. At the beginning of each day, members choose whether to work out or not based on individual workout probabilities. If a member decides to go to the gym that day, they generate either a stamina workout, using only the treadmill, or a strength workout, using 3-6 different machines. Gym arrivals follow peaks from 6am-8am and 6pm-8pm.
+
+When a member arrives at the gym, they begin their workout, and walk to their first exercise, recording how much wait time they accumulate each workout. If it is vacant, they begin using the machine. If not, they wait in line if the person using it only has 1 set left. If they have to wait for more than 1 set, they go on to the next machine and continue their workout, and come back later. If they have to wait when they also come back, they drop the exercise entirely and add a frustration penalty of 5 minutes to their wait tally. 
+
+When the workout is done, the member categorises it as either bad, good or neutral, based on how much time they spent waiting for equipment. The members record their workouts and compare them to their last 10 workouts. If they had too many bad workouts, they quit their membership, but if they had enough good workouts, they might refer a friend to join the gym, and should they choose to join based on a probability, a new member is hatched.
+
+Price sensitivity has been modelled so that members expect more for higher prices. If the price is low, they have a greater patience, and more wait time is required for them to label the workout as bad. If prices are higher, they have less patience, and less wait time is required for them to label it as bad. 
+
+Profit is calculated by membership revenue, machine cost and staff cost, which scales with the amount of active members. 
+
+## HOW TO USE IT
+
+(how to use the model, including a description of each of the items in the Interface tab)
+- initial-members: how many members the gym population begins with.
+- num-machine_name: how many machines of each type the gym operates with.
+- daily-cost-per-machine: how much each machine costs to operate each day
+- peak-strength: how intensive the peak hour arrivals should be
+- max-wait-minutes: how many minutes a member has to accumulate during a workout for it to be registered as bad
+- good-workout-coefficient: fraction of max-wait-minutes, where everything under good-workout-coefficient * max-wait-minutes is labelled as a good workout
+- min-good-workouts: number of good workouts required to refer the gym to a friend
+- recruitment-chance: chance of hatching a new member after another has had sufficient amounts of good workouts
+- monthly-membership-fee: price of gym membership for 1 month
+- members-per-staff: how many members 1 staff can handle
+- daily-cost-per-staff: how much each staff is paid every day (per shift) 
+
+## THINGS TO NOTICE
+
+(suggested things for the user to notice while running the model)
+- Gym peak hours (slow down simulation to notice)
+- Continuous cancellations and recruitments reaching a stable population
+- Daily profit stabilizes with population
+- Low membership fee results in a larger population but less profit
+- High membership fee results in a smaller population but more profit
+
+## THINGS TO TRY
+
+(suggested things for the user to try to do (move sliders, switches, etc.) with the model)
+- Play around with different simulation speeds, from very slow to see what happens each day in more detail, to fast to see what happens long term. 
+- Compare low membership fees to high membership fees
+- Compare a low number of machines to a high number of machines
+- Compare a low membership fee to a high membership fee
+- Compare a small initial population to a high initial population
+
+## EXTENDING THE MODEL
+
+(suggested things to add or change in the Code tab to make the model more complicated, detailed, accurate, etc.)
+- Competitor gyms
+- Favourite workouts
+- Weekday and weekend distributions
+- Per-type machine cost
+
+## CREDITS AND REFERENCES
+
+Created by Sven Jansen</info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="bug" rotatable="true" editableColorIndex="0">
+      <circle x="96" y="182" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="110" y="127" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <circle x="110" y="75" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <line endX="80" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+      <line endX="220" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="flower" rotatable="false" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="135" y="120"></point>
+        <point x="165" y="165"></point>
+        <point x="180" y="210"></point>
+        <point x="180" y="240"></point>
+        <point x="150" y="300"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="240"></point>
+        <point x="195" y="195"></point>
+        <point x="165" y="135"></point>
+      </polygon>
+      <circle x="85" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="147" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="192" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="85" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="70" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="25" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="96" y="51" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="113" y="68" marked="false" color="255" diameter="74" filled="true"></circle>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="189" y="233"></point>
+        <point x="219" y="188"></point>
+        <point x="249" y="173"></point>
+        <point x="279" y="188"></point>
+        <point x="234" y="218"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="180" y="255"></point>
+        <point x="150" y="210"></point>
+        <point x="105" y="210"></point>
+        <point x="75" y="240"></point>
+        <point x="135" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="sheep" rotatable="false" editableColorIndex="15">
+      <circle x="203" y="65" marked="true" color="-1" diameter="88" filled="true"></circle>
+      <circle x="70" y="65" marked="true" color="-1" diameter="162" filled="true"></circle>
+      <circle x="150" y="105" marked="true" color="-1" diameter="120" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="218" y="120"></point>
+        <point x="240" y="165"></point>
+        <point x="255" y="165"></point>
+        <point x="278" y="120"></point>
+      </polygon>
+      <circle x="214" y="72" marked="false" color="-1920102913" diameter="67" filled="true"></circle>
+      <rectangle endX="179" startY="223" marked="true" color="-1" endY="298" startX="164" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="45" y="285"></point>
+        <point x="30" y="285"></point>
+        <point x="30" y="240"></point>
+        <point x="15" y="195"></point>
+        <point x="45" y="210"></point>
+      </polygon>
+      <circle x="3" y="83" marked="true" color="-1" diameter="150" filled="true"></circle>
+      <rectangle endX="80" startY="221" marked="true" color="-1" endY="296" startX="65" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="195" y="285"></point>
+        <point x="210" y="285"></point>
+        <point x="210" y="240"></point>
+        <point x="240" y="210"></point>
+        <point x="195" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="276" y="85"></point>
+        <point x="285" y="105"></point>
+        <point x="302" y="99"></point>
+        <point x="294" y="83"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="219" y="85"></point>
+        <point x="210" y="105"></point>
+        <point x="193" y="99"></point>
+        <point x="201" y="83"></point>
+      </polygon>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="wolf" rotatable="false" editableColorIndex="0">
+      <polygon color="255" filled="true" marked="false">
+        <point x="253" y="133"></point>
+        <point x="245" y="131"></point>
+        <point x="245" y="133"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="2" y="194"></point>
+        <point x="13" y="197"></point>
+        <point x="30" y="191"></point>
+        <point x="38" y="193"></point>
+        <point x="38" y="205"></point>
+        <point x="20" y="226"></point>
+        <point x="20" y="257"></point>
+        <point x="27" y="265"></point>
+        <point x="38" y="266"></point>
+        <point x="40" y="260"></point>
+        <point x="31" y="253"></point>
+        <point x="31" y="230"></point>
+        <point x="60" y="206"></point>
+        <point x="68" y="198"></point>
+        <point x="75" y="209"></point>
+        <point x="66" y="228"></point>
+        <point x="65" y="243"></point>
+        <point x="82" y="261"></point>
+        <point x="84" y="268"></point>
+        <point x="100" y="267"></point>
+        <point x="103" y="261"></point>
+        <point x="77" y="239"></point>
+        <point x="79" y="231"></point>
+        <point x="100" y="207"></point>
+        <point x="98" y="196"></point>
+        <point x="119" y="201"></point>
+        <point x="143" y="202"></point>
+        <point x="160" y="195"></point>
+        <point x="166" y="210"></point>
+        <point x="172" y="213"></point>
+        <point x="173" y="238"></point>
+        <point x="167" y="251"></point>
+        <point x="160" y="248"></point>
+        <point x="154" y="265"></point>
+        <point x="169" y="264"></point>
+        <point x="178" y="247"></point>
+        <point x="186" y="240"></point>
+        <point x="198" y="260"></point>
+        <point x="200" y="271"></point>
+        <point x="217" y="271"></point>
+        <point x="219" y="262"></point>
+        <point x="207" y="258"></point>
+        <point x="195" y="230"></point>
+        <point x="192" y="198"></point>
+        <point x="210" y="184"></point>
+        <point x="227" y="164"></point>
+        <point x="242" y="144"></point>
+        <point x="259" y="145"></point>
+        <point x="284" y="151"></point>
+        <point x="277" y="141"></point>
+        <point x="293" y="140"></point>
+        <point x="299" y="134"></point>
+        <point x="297" y="127"></point>
+        <point x="273" y="119"></point>
+        <point x="270" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="-1" y="195"></point>
+        <point x="14" y="180"></point>
+        <point x="36" y="166"></point>
+        <point x="40" y="153"></point>
+        <point x="53" y="140"></point>
+        <point x="82" y="131"></point>
+        <point x="134" y="133"></point>
+        <point x="159" y="126"></point>
+        <point x="188" y="115"></point>
+        <point x="227" y="108"></point>
+        <point x="236" y="102"></point>
+        <point x="238" y="98"></point>
+        <point x="268" y="86"></point>
+        <point x="269" y="92"></point>
+        <point x="281" y="87"></point>
+        <point x="269" y="103"></point>
+        <point x="269" y="113"></point>
+      </polygon>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 75 [ go ]</previewCommands>
+  <experiments>
+    <experiment name="price-vs-capacity 1" repetitions="5" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="720000">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>mean-recent-profit</metric>
+        <metric>count members</metric>
+        <metric>total-cancellations</metric>
+        <metric>total-recruitments</metric>
+        <metric>cumulative-profit</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="monthly-membership-fee">
+          <value value="30"></value>
+          <value value="50"></value>
+          <value value="70"></value>
+          <value value="90"></value>
+          <value value="110"></value>
+          <value value="130"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-leg-presses">
+          <value value="2"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-members">
+          <value value="350"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-treadmills">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-benches">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-squat-racks">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-cables">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-deadlifts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-pulldowns">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="peak-strength">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-wait-minutes">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="good-workout-coefficient">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-bad-workouts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="min-good-workouts">
+          <value value="7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="recruitment-chance">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-machine">
+          <value value="16"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="members-per-staff">
+          <value value="50"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-staff">
+          <value value="100"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="price-vs-capacity finer sweep" repetitions="5" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="720000">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>mean-recent-profit</metric>
+        <metric>count members</metric>
+        <metric>total-cancellations</metric>
+        <metric>total-recruitments</metric>
+        <metric>cumulative-profit</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="monthly-membership-fee">
+          <value value="100"></value>
+          <value value="110"></value>
+          <value value="120"></value>
+          <value value="130"></value>
+          <value value="140"></value>
+          <value value="150"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-leg-presses">
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-members">
+          <value value="350"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-treadmills">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-benches">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-squat-racks">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-cables">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-deadlifts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-pulldowns">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="peak-strength">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-wait-minutes">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="good-workout-coefficient">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-bad-workouts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="min-good-workouts">
+          <value value="7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="recruitment-chance">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-machine">
+          <value value="16"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="members-per-staff">
+          <value value="50"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-staff">
+          <value value="100"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="price-vs-capacity higher fees" repetitions="5" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="720000">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>mean-recent-profit</metric>
+        <metric>count members</metric>
+        <metric>total-cancellations</metric>
+        <metric>total-recruitments</metric>
+        <metric>cumulative-profit</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="monthly-membership-fee">
+          <value value="160"></value>
+          <value value="180"></value>
+          <value value="200"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-leg-presses">
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-members">
+          <value value="350"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-treadmills">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-benches">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-squat-racks">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-cables">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-deadlifts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-pulldowns">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="peak-strength">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-wait-minutes">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="good-workout-coefficient">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-bad-workouts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="min-good-workouts">
+          <value value="7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="recruitment-chance">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-machine">
+          <value value="16"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="members-per-staff">
+          <value value="50"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-staff">
+          <value value="100"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="price-vs-capacity increased price sensitivity" repetitions="5" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="720000">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>mean-recent-profit</metric>
+        <metric>count members</metric>
+        <metric>total-cancellations</metric>
+        <metric>total-recruitments</metric>
+        <metric>cumulative-profit</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="monthly-membership-fee">
+          <value value="50"></value>
+          <value value="75"></value>
+          <value value="100"></value>
+          <value value="125"></value>
+          <value value="150"></value>
+          <value value="175"></value>
+          <value value="200"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-leg-presses">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-members">
+          <value value="350"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-treadmills">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-benches">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-squat-racks">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-cables">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-deadlifts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-pulldowns">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="peak-strength">
+          <value value="4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-wait-minutes">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="good-workout-coefficient">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-bad-workouts">
+          <value value="3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="min-good-workouts">
+          <value value="7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="recruitment-chance">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-machine">
+          <value value="16"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="members-per-staff">
+          <value value="50"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="daily-cost-per-staff">
+          <value value="100"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+  </experiments>
+</model>
